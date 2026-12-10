@@ -171,6 +171,10 @@ function practice() {
 function library() {
   return `${header("我的词库", "用你正在读的文章、听的音频或想掌握的词来练习。")}
   <details class="panel"><summary>添加词条或批量导入</summary>
+  <form id="import-words"><label for="word-file">选择词库文件（.txt）</label>
+  <input type="file" id="word-file" accept=".txt,text/plain" aria-describedby="word-file-note" required>
+  <p id="word-file-note" class="small muted">使用 UTF-8 文本。文件在本机读取，已有的同名词条会跳过。</p>
+  <div class="actions"><button type="submit" class="primary">导入文件</button></div><p id="import-status" role="status"></p></form>
   <form id="new-words"><label for="batch">每行一个词条，用竖线隔开各项</label>
   <p class="small muted">格式为 英文 | 中文 | 搭配 | 学习例句 | 复测例句。前两项必填，复测例句需包含目标词原形。</p>
   <textarea id="batch" required placeholder="remind | 提醒 | remind me | Please remind me to call Sam. | Could you remind me tomorrow?"></textarea>
@@ -277,6 +281,84 @@ document.addEventListener("click", event => {
   if (action === "next") advance();
 });
 
+function importWords(text, {statusId, focusId, skipDuplicates = false}) {
+  const seen = new Set(state.words.map(word => normalize(word.word)));
+  const entries = [];
+  let skipped = 0;
+  let errorCount = 0;
+  const errors = [];
+  for (const [index, raw] of text.split(/\r\n?|\n/).entries()) {
+    const line = raw.trim();
+    if (!line) continue;
+    const parts = line.split(/[|｜]/).map(value => value.trim());
+    const [word, meaning, chunk = "", example = "", transfer = ""] = parts;
+    const key = normalize(word);
+    const entry = {word, meaning, chunk, example, transfer};
+    let error = "";
+    if (!key || !meaning || parts.length > 5) error = "格式有误。";
+    else if (seen.has(key)) {
+      if (skipDuplicates) skipped += 1;
+      else error = "已有同名词条。";
+      if (!error) continue;
+    } else if (transfer && (!blank(entry).test(transfer) || normalize(transfer) === normalize(example))) {
+      error = "复测例句应包含目标词，且与学习例句不同。";
+    }
+    if (error) {
+      errorCount += 1;
+      if (errors.length < 5) errors.push(`第 ${index + 1} 行${error}`);
+      continue;
+    }
+    seen.add(key);
+    entries.push({...entry, id: crypto.randomUUID?.() ?? `${Date.now()}-${index}`});
+  }
+
+  const status = document.getElementById(statusId);
+  if (errorCount) {
+    status.textContent = `本次未导入。共 ${errorCount} 行需修改。${errors.join(" ")}`;
+    return;
+  }
+  if (!entries.length) {
+    status.textContent = skipped ? `没有可添加的新词条，已跳过 ${skipped} 条同名词条。` : "请输入至少一个词条。";
+    return;
+  }
+  for (const entry of entries) state.words.push(entry);
+  save();
+  render();
+  main.querySelector("details").open = true;
+  document.getElementById(statusId).textContent = `已添加 ${entries.length} 个词条。${skipped ? `已跳过 ${skipped} 条同名词条。` : ""}`;
+  document.getElementById(focusId).focus();
+}
+
+async function importFile(form) {
+  const input = form.querySelector("#word-file");
+  const file = input.files[0];
+  const status = form.querySelector("#import-status");
+  if (!file || !/\.txt$/i.test(file.name)) {
+    status.textContent = "请选择 .txt 文本文件。";
+    return;
+  }
+  const submit = form.querySelector("button");
+  if (submit.disabled) return;
+  submit.disabled = true;
+  status.textContent = "正在读取文件…";
+  try {
+    let text;
+    try {
+      text = new TextDecoder("utf-8", {fatal: true}).decode(await file.arrayBuffer());
+    } catch {
+      status.textContent = "文件读取失败，请确认它是 UTF-8 文本。";
+      return;
+    }
+    if (form.isConnected && input.files[0] === file) {
+      importWords(text, {statusId: "import-status", focusId: "word-file", skipDuplicates: true});
+    } else {
+      status.textContent = "";
+    }
+  } finally {
+    submit.disabled = false;
+  }
+}
+
 main.addEventListener("submit", event => {
   event.preventDefault();
   if (event.target.id === "answer-form") {
@@ -295,38 +377,9 @@ main.addEventListener("submit", event => {
     }
   }
   if (event.target.id === "new-words") {
-    const field = document.querySelector("#batch");
-    const lines = field.value.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
-    const seen = new Set(state.words.map(word => normalize(word.word)));
-    const entries = [];
-    const errors = [];
-    lines.forEach((line, index) => {
-      const parts = line.split(/[|｜]/).map(value => value.trim());
-      const [word, meaning, chunk = "", example = "", transfer = ""] = parts;
-      const key = normalize(word);
-      const entry = {word, meaning, chunk, example, transfer};
-      if (!key || !meaning || parts.length > 5) errors.push(`第 ${index + 1} 行格式有误。`);
-      else if (seen.has(key)) errors.push(`第 ${index + 1} 行已有同名词条。`);
-      else if (transfer && (!blank(entry).test(transfer) || normalize(transfer) === normalize(example))) {
-        errors.push(`第 ${index + 1} 行的复测例句应包含目标词，且与学习例句不同。`);
-      } else {
-        seen.add(key);
-        entries.push({...entry, id: crypto.randomUUID?.() ?? `${Date.now()}-${index}`});
-      }
-    });
-    const status = document.querySelector("#library-status");
-    if (errors.length || !entries.length) {
-      status.textContent = errors.join(" ") || "请输入至少一个词条。";
-      return;
-    }
-    state.words.push(...entries);
-    save();
-    render();
-    main.querySelector("details").open = true;
-    const confirmation = document.querySelector("#library-status");
-    confirmation.textContent = `已添加 ${entries.length} 个词条。`;
-    document.querySelector("#batch").focus();
+    importWords(document.querySelector("#batch").value, {statusId: "library-status", focusId: "batch"});
   }
+  if (event.target.id === "import-words") void importFile(event.target);
 });
 
 main.addEventListener("change", event => {
